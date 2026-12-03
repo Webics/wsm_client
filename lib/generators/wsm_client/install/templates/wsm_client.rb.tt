@@ -1,0 +1,26 @@
+# frozen_string_literal: true
+
+# WsmClient loads credentials automatically from `Rails.application.credentials.wsm`
+# (and allows WSM_* environment variables to override them).
+#
+# Add to `bin/rails credentials:edit --environment=<env>`:
+#   wsm:
+#     server_id: "<uuid>"
+#     api_secret: "<secret>"
+#     public_key: "<wsm-ed25519-public-key>"
+#     allow_remote_commands: true
+#     # endpoint: "https://wsm.example.com" # required only for outbound mode / notify-deploy
+#     # allowed_ips: []
+
+WsmClient.configure do |config|
+  # Required only when pushing outbound heartbeats or running `wsm-client notify-deploy`:
+  # config.endpoint = ENV["WSM_ENDPOINT"]
+
+  # Optional overrides (defaults: health:check, delayed_job:status, delayed_job:restart):
+  # config.allowed_commands = %w[health:check delayed_job:status delayed_job:restart]
+  # config.delayed_job_workers = 2
+  # config.delayed_job_queues = %w[default mailers]
+end
+
+# Optional custom health checks:
+# WsmClient.register_check(:redis) { Redis.current.ping == "PONG" }

@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+FROM ruby:3.4-slim
+
+WORKDIR /gem
+
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends build-essential git procps && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY wsm_client.gemspec Gemfile Rakefile ./
+COPY lib/wsm_client/version.rb lib/wsm_client/version.rb
+
+RUN bundle install
+
+COPY . .
+
+CMD ["bundle", "exec", "rspec", "--format", "documentation"]
