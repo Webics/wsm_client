@@ -1,123 +1,98 @@
 # frozen_string_literal: true
 
-require "logger"
-require "uri"
-
 module WsmClient
+  # Settings resolve in this order (first one set wins):
+  #   1. config/initializers/wsm_client.rb
+  #   2. WSM_* environment variables
+  #   3. Rails credentials under `wsm:`
+  #   4. the defaults below
   class Configuration
-    DEFAULT_HEARTBEAT_INTERVAL = 30
-    DEFAULT_COMMAND_TIMEOUT = 60
-    DEFAULT_ALLOWED_COMMANDS = %w[
-      health:check
-      delayed_job:status
-      delayed_job:restart
-    ].freeze
+    DEFAULT_ALLOWED_COMMANDS = %w[health:check delayed_job:status delayed_job:restart].freeze
 
-    attr_accessor :endpoint,
-                  :server_id,
-                  :api_secret,
-                  :previous_api_secret,
-                  :public_keys,
-                  :allowed_portal_ips,
-                  :app_root,
-                  :rails_env,
-                  :heartbeat_interval,
-                  :http_open_timeout,
-                  :http_read_timeout,
-                  :allow_insecure_http,
-                  :allow_remote_commands,
-                  :allowed_commands,
-                  :command_timeout,
-                  :max_clock_skew,
-                  :delayed_job_adapter,
-                  :delayed_job_bin,
-                  :delayed_job_workers,
-                  :delayed_job_queues,
-                  :delayed_job_pid_dir,
-                  :delayed_job_custom_handler,
-                  :replay_cache_path,
-                  :pid_file,
-                  :logger
+    # Settings that can come from ENV or credentials. ENV names are WSM_<NAME>.
+    CREDENTIAL_KEYS = %i[mount_path server_id api_secret previous_api_secret public_keys allowed_portal_ips allow_remote_commands
+                         database_backup_path].freeze
 
-    alias portal_url endpoint
-    alias portal_url= endpoint=
-    alias public_key public_keys
-    alias public_key= public_keys=
-    alias allowed_ips allowed_portal_ips
-    alias allowed_ips= allowed_portal_ips=
+    # Path the host app mounts the engine at. There is no default: pick something unguessable.
+    attr_accessor :mount_path
+
+    # Credentials / connection
+    attr_accessor :server_id, :api_secret, :previous_api_secret, :public_keys, :allowed_portal_ips
+
+    # Commands
+    attr_writer :allow_remote_commands
+    attr_accessor :allowed_commands, :command_timeout, :max_clock_skew
+
+    # bin/delayed_job control. Set `delayed_job_handler` to a callable `(subcommand, params) -> Hash | bool`
+    # to manage workers some other way (systemd, a supervisor, ...).
+    attr_accessor :delayed_job_bin, :delayed_job_workers, :delayed_job_queues, :delayed_job_pid_dir, :delayed_job_handler
+
+    # Backup signal for GET /database_health (optional). `database_backup_path` is a glob of backup
+    # files (newest mtime = last backup); `database_backup_check` is a callable returning the time of
+    # the last backup (or a Hash with :last_backup_at, :size_bytes, :message) for backups stored elsewhere.
+    attr_accessor :database_backup_path, :database_backup_check
+
+    # Request timings and exceptions (see RequestStats). Requests slower than `slow_request_ms` count as slow.
+    attr_writer :track_requests
+    attr_accessor :slow_request_ms
+    attr_accessor :request_stats_path
+
+    # Set by the engine from the host app
+    attr_accessor :app_root, :rails_env, :replay_cache_path
 
     attr_reader :custom_checks
 
-    def initialize
-      @endpoint = ENV["WSM_ENDPOINT"] || ENV["WSM_PORTAL_URL"]
-      @server_id = ENV["WSM_SERVER_ID"]
-      @api_secret = ENV["WSM_API_SECRET"]
-      @previous_api_secret = ENV["WSM_PREVIOUS_API_SECRET"]
-      @public_keys = parse_env_public_keys(ENV["WSM_PUBLIC_KEYS"] || ENV["WSM_PUBLIC_KEY"])
-      @allowed_portal_ips = parse_env_list(ENV["WSM_ALLOWED_IPS"] || ENV["WSM_ALLOWED_PORTAL_IPS"])
-      @app_root = default_app_root
-      @rails_env = ENV["RAILS_ENV"] || ENV["RACK_ENV"] || "production"
-      @heartbeat_interval = (ENV["WSM_HEARTBEAT_INTERVAL"] || DEFAULT_HEARTBEAT_INTERVAL).to_i
-      @http_open_timeout = 10
-      @http_read_timeout = 15
-      @allow_insecure_http = ENV["WSM_ALLOW_INSECURE_HTTP"] == "true"
-      @allow_remote_commands = ENV["WSM_ALLOW_REMOTE_COMMANDS"] == "true"
+    def initialize(env: ENV)
+      @mount_path = env["WSM_MOUNT_PATH"]
+      @server_id = env["WSM_SERVER_ID"]
+      @api_secret = env["WSM_API_SECRET"]
+      @previous_api_secret = env["WSM_PREVIOUS_API_SECRET"]
+      @public_keys = env["WSM_PUBLIC_KEYS"] || env["WSM_PUBLIC_KEY"]
+      @allowed_portal_ips = env["WSM_ALLOWED_PORTAL_IPS"]
+      @allow_remote_commands = env.key?("WSM_ALLOW_REMOTE_COMMANDS") ? env["WSM_ALLOW_REMOTE_COMMANDS"] == "true" : nil
+
       @allowed_commands = DEFAULT_ALLOWED_COMMANDS.dup
-      @command_timeout = DEFAULT_COMMAND_TIMEOUT
+      @command_timeout = 60
       @max_clock_skew = 60
-      @delayed_job_adapter = :bin_delayed_job
+
       @delayed_job_bin = "bin/delayed_job"
-      @delayed_job_workers = ENV["WSM_DJ_WORKERS"]&.to_i
+      @delayed_job_workers = env["WSM_DJ_WORKERS"]&.to_i
       @delayed_job_queues = []
       @delayed_job_pid_dir = nil
-      @delayed_job_custom_handler = nil
+      @delayed_job_handler = nil
+
+      @database_backup_path = env["WSM_DATABASE_BACKUP_PATH"]
+      @database_backup_check = nil
+
+      @track_requests = env["WSM_TRACK_REQUESTS"] != "false"
+      @slow_request_ms = (env["WSM_SLOW_REQUEST_MS"] || 1000).to_i
+      @request_stats_path = nil
+
+      @app_root = Dir.pwd
+      @rails_env = env["RAILS_ENV"] || env["RACK_ENV"] || "production"
       @replay_cache_path = nil
-      @pid_file = nil
       @custom_checks = {}
-      @logger = Logger.new($stdout).tap do |log|
-        log.level = Logger::INFO
-        log.progname = "wsm_client"
-      end
     end
 
-    # Loads defaults and encrypted `Rails.application.credentials.wsm` settings.
-    # Precedence: WsmClient.configure > WSM_* ENV > Rails credentials > defaults.
-    def load_from_rails!(app)
+    # Called by the engine before config/initializers run.
+    def apply_rails_defaults(app)
       @app_root = app.root.to_s
       @rails_env = ::Rails.env.to_s
       @replay_cache_path ||= app.root.join("tmp", "wsm_client_replay_cache.json").to_s
+      @request_stats_path ||= app.root.join("tmp", "wsm_client_request_stats.json").to_s
+      fill_blanks_from(rails_credentials(app))
+    end
 
-      creds = extract_rails_credentials(app)
-      return self if creds.empty?
+    # Fills settings that are still unset; never overrides a value already set.
+    def fill_blanks_from(values)
+      values.each do |key, value|
+        key = key.to_sym
+        key = :public_keys if key == :public_key
+        next unless CREDENTIAL_KEYS.include?(key)
 
-      @endpoint ||= creds[:endpoint] || creds[:portal_url]
-      @server_id ||= creds[:server_id]
-      @api_secret ||= creds[:api_secret]
-      @previous_api_secret ||= creds[:previous_api_secret]
-
-      if normalized_public_keys.empty?
-        cred_keys = creds[:public_keys] || creds[:public_key]
-        @public_keys = cred_keys if cred_keys
+        current = instance_variable_get("@#{key}")
+        instance_variable_set("@#{key}", value) if current.nil? || current == ""
       end
-
-      if Array(@allowed_portal_ips).empty?
-        cred_ips = creds[:allowed_ips] || creds[:allowed_portal_ips]
-        @allowed_portal_ips = Array(cred_ips).map(&:to_s) if cred_ips
-      end
-
-      if !ENV.key?("WSM_ALLOW_REMOTE_COMMANDS") && !creds[:allow_remote_commands].nil?
-        @allow_remote_commands = creds[:allow_remote_commands] == true
-      end
-
-      if creds[:allowed_commands].is_a?(Array) && !creds[:allowed_commands].empty?
-        @allowed_commands = creds[:allowed_commands].map(&:to_s)
-      end
-
-      @delayed_job_bin = creds[:delayed_job_bin].to_s if creds[:delayed_job_bin]
-      @delayed_job_workers ||= creds[:delayed_job_workers]&.to_i if creds[:delayed_job_workers]
-      @delayed_job_queues = Array(creds[:delayed_job_queues]).map(&:to_s) if creds[:delayed_job_queues]
-
-      self
     end
 
     def register_check(name, &block)
@@ -126,110 +101,60 @@ module WsmClient
       @custom_checks[name.to_s] = block
     end
 
-    def validate!(require_endpoint: true)
-      validate_endpoint! if require_endpoint || !blank?(@endpoint)
-      raise ConfigurationError, "server_id is required" if blank?(@server_id)
-      raise ConfigurationError, "api_secret is required" if blank?(@api_secret)
-
-      if @allow_remote_commands && normalized_public_keys.empty?
-        raise ConfigurationError,
-              "public_key (or public_keys) must be configured when allow_remote_commands is enabled"
-      end
-
-      if @heartbeat_interval < 5
-        raise ConfigurationError, "heartbeat_interval must be at least 5 seconds"
-      end
-
-      true
+    def allow_remote_commands
+      @allow_remote_commands == true
     end
+    alias allow_remote_commands? allow_remote_commands
 
-    def validate_engine!
-      validate!(require_endpoint: false)
+    def track_requests
+      @track_requests != false
     end
+    alias track_requests? track_requests
 
+    # => { "key_id" => "base64 public key" }
+    # Accepts a Hash, an Array, or a String like "KEY" / "v1:KEY,v2:KEY".
     def normalized_public_keys
-      case @public_keys
-      when Hash
-        @public_keys.transform_keys(&:to_s).reject { |_, v| blank?(v) }
-      when Array
-        @public_keys.reject { |v| blank?(v) }.each_with_index.to_h { |v, i| ["key_#{i}", v.to_s.strip] }
-      when String
-        blank?(@public_keys) ? {} : { "default" => @public_keys.strip }
-      else
-        {}
+      return @public_keys.to_h { |k, v| [k.to_s, v.to_s.strip] }.reject { |_, v| v.empty? } if @public_keys.is_a?(Hash)
+
+      list(@public_keys).each_with_index.to_h do |entry, idx|
+        key_id, key = entry.include?(":") ? entry.split(":", 2).map(&:strip) : ["key_#{idx}", entry]
+        [key_id, key]
       end
+    end
+
+    # "/abc" for "abc", "/abc/" or "/abc"; nil when unset.
+    def normalized_mount_path
+      path = @mount_path.to_s.strip.delete_prefix("/").delete_suffix("/")
+      path.empty? ? nil : "/#{path}"
     end
 
     def normalized_allowed_commands
-      Array(@allowed_commands).map(&:to_s).uniq
+      list(@allowed_commands).uniq
+    end
+
+    def normalized_allowed_portal_ips
+      list(@allowed_portal_ips)
     end
 
     def capabilities_payload
       {
-        allow_remote_commands: !!@allow_remote_commands,
-        allowed_commands: @allow_remote_commands ? normalized_allowed_commands : [],
-        delayed_job_adapter: @delayed_job_adapter.to_s
+        allow_remote_commands: allow_remote_commands?,
+        allowed_commands: allow_remote_commands? ? normalized_allowed_commands : []
       }
     end
 
     private
 
-    def validate_endpoint!
-      raise ConfigurationError, "endpoint is required (set config.endpoint or WSM_ENDPOINT)" if blank?(@endpoint)
-
-      uri = URI.parse(@endpoint.to_s.strip)
-      unless %w[http https].include?(uri.scheme) && !blank?(uri.host)
-        raise ConfigurationError, "endpoint must be a valid http(s) URL"
-      end
-
-      if uri.scheme == "http" && !@allow_insecure_http
-        raise ConfigurationError,
-              "endpoint must use https:// (set allow_insecure_http = true only for local development)"
-      end
-    rescue URI::InvalidURIError => e
-      raise ConfigurationError, "Invalid endpoint: #{e.message}"
+    def list(value)
+      items = value.is_a?(String) ? value.split(",") : Array(value)
+      items.map { |v| v.to_s.strip }.reject(&:empty?)
     end
 
-    def extract_rails_credentials(app)
-      return {} unless app.respond_to?(:credentials)
-
-      raw = app.credentials.dig(:wsm)
-      raw.is_a?(Hash) ? raw.transform_keys(&:to_sym) : {}
+    def rails_credentials(app)
+      creds = app.credentials[:wsm]
+      creds.respond_to?(:to_h) ? creds.to_h : {}
     rescue StandardError
       {}
-    end
-
-    def default_app_root
-      if defined?(::Rails) && ::Rails.respond_to?(:root) && ::Rails.root
-        ::Rails.root.to_s
-      else
-        Dir.pwd
-      end
-    end
-
-    def parse_env_public_keys(raw)
-      return {} if blank?(raw)
-
-      keys = {}
-      raw.split(",").map(&:strip).reject(&:empty?).each_with_index do |entry, idx|
-        if entry.include?(":")
-          k, v = entry.split(":", 2)
-          keys[k.strip] = v.strip
-        else
-          keys["key_#{idx}"] = entry
-        end
-      end
-      keys
-    end
-
-    def parse_env_list(raw)
-      return [] if blank?(raw)
-
-      raw.split(",").map(&:strip).reject(&:empty?)
-    end
-
-    def blank?(value)
-      value.nil? || value.to_s.strip.empty?
     end
   end
 end

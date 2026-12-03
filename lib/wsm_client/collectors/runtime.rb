@@ -16,7 +16,7 @@ module WsmClient
           ruby_description: RUBY_DESCRIPTION,
           rails_version: detect_rails_version,
           environment: @rails_env,
-          revision: detect_revision,
+          revision: revision,
           pid: Process.pid
         }
       end
@@ -27,6 +27,13 @@ module WsmClient
         return ::Rails.version if defined?(::Rails) && ::Rails.respond_to?(:version)
 
         nil
+      end
+
+      # The deployed revision doesn't change while this process runs, so look it up once.
+      def revision
+        return @revision if defined?(@revision)
+
+        @revision = detect_revision
       end
 
       def detect_revision

@@ -3,7 +3,6 @@
 module WsmClient
   class Error < StandardError; end
   class ConfigurationError < Error; end
-  class TransportError < Error; end
   class AuthenticationError < Error; end
 
   class CommandRejectedError < Error
@@ -14,6 +13,4 @@ module WsmClient
       super(message)
     end
   end
-
-  class CommandTimeoutError < Error; end
 end

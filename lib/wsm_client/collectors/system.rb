@@ -9,7 +9,6 @@ module WsmClient
       def initialize(app_root: Dir.pwd)
         @app_root = app_root
         @prev_cpu_sample = nil
-        @cpu_mutex = Mutex.new
       end
 
       def collect
@@ -41,29 +40,27 @@ module WsmClient
       end
 
       def collect_linux_cpu_percent
-        @cpu_mutex.synchronize do
-          sample = read_proc_stat_cpu
-          return nil unless sample
+        sample = read_proc_stat_cpu
+        return nil unless sample
 
-          prev = @prev_cpu_sample
+        prev = @prev_cpu_sample
+        @prev_cpu_sample = sample
+
+        unless prev
+          sleep 0.05
+          next_sample = read_proc_stat_cpu
+          return nil unless next_sample
+
+          prev = sample
+          sample = next_sample
           @prev_cpu_sample = sample
-
-          unless prev
-            sleep 0.05
-            next_sample = read_proc_stat_cpu
-            return nil unless next_sample
-
-            prev = sample
-            sample = next_sample
-            @prev_cpu_sample = sample
-          end
-
-          total_diff = sample[:total] - prev[:total]
-          idle_diff = sample[:idle] - prev[:idle]
-          return 0.0 if total_diff <= 0
-
-          (((total_diff - idle_diff).to_f / total_diff) * 100.0).round(2)
         end
+
+        total_diff = sample[:total] - prev[:total]
+        idle_diff = sample[:idle] - prev[:idle]
+        return 0.0 if total_diff <= 0
+
+        (((total_diff - idle_diff).to_f / total_diff) * 100.0).round(2)
       end
 
       def read_proc_stat_cpu

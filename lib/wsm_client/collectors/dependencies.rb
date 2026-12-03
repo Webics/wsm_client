@@ -5,18 +5,24 @@ require "digest"
 module WsmClient
   module Collectors
     # Parses Gemfile.lock and Gemfile to build a fingerprinted dependency inventory
-    # for outdated gem detection and CVE auditing in the Portal.
+    # for outdated gem detection and CVE auditing.
     class Dependencies
       def initialize(app_root:)
         @app_root = app_root
+        @fingerprint_cache = nil
       end
 
+      # SHA-256 of Gemfile.lock, recomputed only when the file's mtime or size changes.
       def fingerprint
         lockfile_path = File.join(@app_root, "Gemfile.lock")
-        return nil unless File.file?(lockfile_path)
+        stat = File.stat(lockfile_path)
+        cache_key = [stat.mtime, stat.size]
+        return @fingerprint_cache[1] if @fingerprint_cache&.first == cache_key
 
-        Digest::SHA256.hexdigest(File.read(lockfile_path))
-      rescue StandardError
+        sha = Digest::SHA256.file(lockfile_path).hexdigest
+        @fingerprint_cache = [cache_key, sha]
+        sha
+      rescue SystemCallError
         nil
       end
 

@@ -16,19 +16,9 @@ RSpec.describe WsmClient::Commands::Dispatcher do
     config.allowed_commands = %w[delayed_job:restart delayed_job:status health:check]
     config.public_keys = { "v1" => keypair[:public_key_b64] }
     config.command_timeout = timeout
+    yield config if block_given?
 
-    verifier = WsmClient::Crypto::CommandVerifier.new(
-      server_id: config.server_id,
-      public_keys: config.normalized_public_keys,
-      allowed_commands: config.normalized_allowed_commands,
-      allow_remote_commands: config.allow_remote_commands
-    )
-
-    described_class.new(
-      config: config,
-      verifier: verifier,
-      snapshot_collector: WsmClient::Collectors::Snapshot.new(config: config)
-    )
+    described_class.new(config: config, snapshot_collector: WsmClient::Collectors::Snapshot.new(config: config))
   end
 
   it "executes bin/delayed_job restart safely with array args and RAILS_ENV" do
@@ -74,6 +64,32 @@ RSpec.describe WsmClient::Commands::Dispatcher do
       expect(result.status).to eq("rejected")
       expect(result.output).to include("Invalid queue name")
     end
+  end
+
+  it "uses delayed_job_handler instead of bin/delayed_job when configured" do
+    calls = []
+    dispatcher = build_dispatcher(app_root: Dir.pwd) do |config|
+      config.delayed_job_handler = lambda { |subcommand, params|
+        calls << [subcommand, params]
+        { output: "restarted via systemd" }
+      }
+    end
+
+    cmd = sign_command(private_key: keypair[:private_key], server_id: server_id, action: "delayed_job:restart", params: { "workers" => 3 })
+    result = dispatcher.dispatch(cmd)
+
+    expect(result.status).to eq("succeeded")
+    expect(result.output).to eq("restarted via systemd")
+    expect(calls).to eq([["restart", { "workers" => 3 }]])
+  end
+
+  it "rejects commands that are not allowlisted" do
+    dispatcher = build_dispatcher(app_root: Dir.pwd)
+    cmd = sign_command(private_key: keypair[:private_key], server_id: server_id, action: "delayed_job:clear_failed")
+
+    result = dispatcher.dispatch(cmd)
+    expect(result.status).to eq("rejected")
+    expect(result.output).to include("not_allowed")
   end
 
   it "enforces command timeout and terminates hanging processes" do

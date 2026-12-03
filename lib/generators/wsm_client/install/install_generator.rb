@@ -1,39 +1,33 @@
 # frozen_string_literal: true
 
 require "rails/generators/base"
+require "securerandom"
 
 module WsmClient
   module Generators
+    # Mounts the engine. All required settings live in credentials or ENV, so no initializer is generated.
     class InstallGenerator < ::Rails::Generators::Base
-      source_root File.expand_path("templates", __dir__)
-      desc "Mounts WsmClient::Engine at the given endpoint path and creates config/initializers/wsm_client.rb."
+      desc "Mounts WsmClient::Engine at the path configured in credentials (wsm.mount_path) or WSM_MOUNT_PATH."
 
-      argument :mount_path,
-               type: :string,
-               desc: "Route path where WsmClient::Engine will be mounted (e.g. /internal/status)"
-
-      def validate_mount_path
-        normalized = normalized_mount_path
-        return if normalized.length > 1
-
-        raise ::Thor::Error,
-              "A non-root mount_path is required (e.g. `rails generate wsm_client:install /internal/wsm`)."
-      end
-
-      def copy_initializer
-        template "wsm_client.rb.tt", "config/initializers/wsm_client.rb"
-      end
-
+      # The path is read from config at boot, so it never appears in the app's source.
       def mount_engine
-        route %(mount WsmClient::Engine => "#{normalized_mount_path}")
+        route "mount WsmClient::Engine, at: WsmClient.mount_path if WsmClient.mount_path"
       end
 
-      private
+      def show_credentials
+        say <<~TEXT
 
-      def normalized_mount_path
-        path = mount_path.to_s.strip
-        path = "/#{path}" unless path.start_with?("/")
-        path.sub(%r{/+\z}, "")
+          Add this to `bin/rails credentials:edit` (or set the matching WSM_* env vars).
+          The engine is only mounted once mount_path is set.
+
+            wsm:
+              mount_path: "/#{SecureRandom.alphanumeric(24).downcase}"
+              server_id: "<from your portal>"
+              api_secret: "<from your portal>"
+              public_key: "<from your portal>"
+              allow_remote_commands: true
+
+        TEXT
       end
     end
   end

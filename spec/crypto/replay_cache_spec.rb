@@ -3,18 +3,20 @@
 require "spec_helper"
 
 RSpec.describe WsmClient::Crypto::ReplayCache do
-  it "shares replay state across separate instances backed by the same file (multi-worker Puma)" do
+  it "records a key once and forgets it after the TTL" do
+    cache = described_class.new(ttl: 10)
+
+    expect(cache.record_if_new("a", now: 100)).to be(true)
+    expect(cache.record_if_new("a", now: 105)).to be(false)
+    expect(cache.record_if_new("a", now: 111)).to be(true)
+  end
+
+  it "shares state between instances through the file (e.g. Puma workers)" do
     Dir.mktmpdir do |dir|
-      path = File.join(dir, "replay_cache.json")
-      worker_a = described_class.new(path: path, ttl: 120)
-      worker_b = described_class.new(path: path, ttl: 120)
-
-      expect(worker_a.record_if_new("nonce-1", now: 1_000)).to be(true)
-      expect(worker_b.seen?("nonce-1", now: 1_010)).to be(true)
-      expect(worker_b.record_if_new("nonce-1", now: 1_010)).to be(false)
-
-      # After TTL expires, entry is pruned and allowed again
-      expect(worker_b.record_if_new("nonce-1", now: 1_200)).to be(true)
+      path = File.join(dir, "tmp", "replay.json")
+      expect(described_class.new(path: path).record_if_new("nonce-1")).to be(true)
+      expect(described_class.new(path: path).record_if_new("nonce-1")).to be(false)
+      expect(described_class.new(path: path).record_if_new("nonce-2")).to be(true)
     end
   end
 end

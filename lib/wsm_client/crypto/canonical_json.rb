@@ -5,7 +5,7 @@ require "json"
 module WsmClient
   module Crypto
     # Produces deterministic, compact JSON with recursively sorted keys so that
-    # Portal and Agent always compute identical canonical byte sequences.
+    # signer and verifier always compute identical canonical byte sequences.
     module CanonicalJson
       module_function
 

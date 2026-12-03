@@ -1,118 +1,65 @@
 # frozen_string_literal: true
 
-require "json"
 require "fileutils"
+require "json"
 
 module WsmClient
   module Crypto
-    # Bounded TTL cache preventing the same command_id or request nonce from ever
-    # executing twice. When a disk `path` is provided, reads and writes use an
-    # exclusive file lock (`flock`) so multi-worker Puma deployments share replay
-    # state safely across processes.
+    # Remembers request nonces and command ids so nothing is accepted twice.
+    #
+    # With a `path` the cache is a small JSON file guarded by flock, so every Puma worker
+    # on the host shares it and a restart does not reopen the replay window. If the file
+    # can't be written, it falls back to memory for that process.
     class ReplayCache
-      DEFAULT_TTL = 600 # 10 minutes
+      TTL = 600
       MAX_ENTRIES = 5_000
 
-      def initialize(path: nil, ttl: DEFAULT_TTL)
+      def initialize(path: nil, ttl: TTL)
         @path = path
         @ttl = ttl
         @mutex = Mutex.new
-        @entries = {}
-        load_from_disk if @path
+        @memory = {}
       end
 
-      def seen?(command_id, now: Time.now.to_i)
-        id = command_id.to_s
+      # Records `key` and returns true, or returns false if it was already recorded.
+      def record_if_new(key, now: Time.now.to_i)
         @mutex.synchronize do
-          if @path
-            with_locked_store(now: now, write: false) { |entries| entries.key?(id) }
-          else
-            prune!(@entries, now)
-            @entries.key?(id)
-          end
-        end
-      end
+          return record(@memory, key.to_s, now) unless @path
 
-      # Atomically records command_id if unseen. Returns true if newly recorded, false if already seen.
-      def record_if_new(command_id, now: Time.now.to_i)
-        id = command_id.to_s
-        @mutex.synchronize do
-          if @path
-            with_locked_store(now: now, write: true) do |entries|
-              next false if entries.key?(id)
-
-              entries[id] = now + @ttl
-              trim_to_max!(entries)
-              true
-            end
-          else
-            prune!(@entries, now)
-            return false if @entries.key?(id)
-
-            @entries[id] = now + @ttl
-            trim_to_max!(@entries)
-            true
-          end
+          record_in_file(key.to_s, now)
+        rescue SystemCallError, IOError
+          record(@memory, key.to_s, now)
         end
       end
 
       private
 
-      def prune!(entries, now)
-        entries.delete_if { |_, exp| exp <= now }
+      def record(entries, key, now)
+        entries.delete_if { |_, expires_at| expires_at <= now }
+        return false if entries.key?(key)
+
+        entries[key] = now + @ttl
+        entries.shift while entries.size > MAX_ENTRIES
+        true
       end
 
-      def trim_to_max!(entries)
-        return if entries.size <= MAX_ENTRIES
-
-        overflow = entries.size - MAX_ENTRIES
-        entries.keys.first(overflow).each { |k| entries.delete(k) }
-      end
-
-      def load_from_disk
-        return unless File.exist?(@path)
-
-        data = parse_entries(File.read(@path), Time.now.to_i)
-        @entries.merge!(data)
-      rescue StandardError
-        @entries = {}
-      end
-
-      def with_locked_store(now:, write:)
+      def record_in_file(key, now)
         FileUtils.mkdir_p(File.dirname(@path))
         File.open(@path, File::RDWR | File::CREAT, 0o600) do |file|
-          file.flock(write ? File::LOCK_EX : File::LOCK_SH)
-          disk_entries = parse_entries(file.read, now)
-          @entries.merge!(disk_entries)
-          prune!(@entries, now)
+          file.flock(File::LOCK_EX)
+          entries = parse(file.read)
+          return false unless record(entries, key, now)
 
-          result = yield(@entries)
-
-          if write && result
-            file.rewind
-            file.truncate(0)
-            file.write(JSON.generate(@entries))
-            file.flush
-          end
-
-          result
+          file.rewind
+          file.truncate(0)
+          file.write(JSON.generate(entries))
+          true
         end
-      rescue StandardError
-        # Fallback to in-memory protection if disk path is unwritable
-        prune!(@entries, now)
-        yield(@entries)
       end
 
-      def parse_entries(raw, now)
-        return {} if raw.nil? || raw.strip.empty?
-
-        data = JSON.parse(raw)
-        return {} unless data.is_a?(Hash)
-
-        data.each_with_object({}) do |(k, exp), acc|
-          exp_i = exp.to_i
-          acc[k.to_s] = exp_i if exp_i > now
-        end
+      def parse(raw)
+        data = raw.to_s.empty? ? {} : JSON.parse(raw)
+        data.is_a?(Hash) ? data.transform_values(&:to_i) : {}
       rescue JSON::ParserError
         {}
       end
